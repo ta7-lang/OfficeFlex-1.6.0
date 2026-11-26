@@ -1,0 +1,99 @@
+name: Сборка OfficeFlex (Windows x64)
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Получить файлы репозитория
+        uses: actions/checkout@v5
+
+      - name: Распаковать архив с исходниками (если загружен zip)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path package.json)) {
+            # Ищем во всех zip (и в zip внутри zip) package.json приложения и берём самую новую версию
+            $queue = [System.Collections.Generic.List[string]]::new()
+            Get-ChildItem -Path . -Recurse -Filter *.zip | ForEach-Object { $queue.Add($_.FullName) }
+            $cands = @(); $i = 0
+            while ($i -lt $queue.Count -and $i -lt 50) {
+              $z = $queue[$i]; $i++
+              $dest = Join-Path $env:RUNNER_TEMP ("ofsrc_" + $i)
+              Write-Host "Проверяю архив: $z"
+              try { Expand-Archive -Path $z -DestinationPath $dest -Force } catch { Write-Warning "Не удалось распаковать $z : $_"; continue }
+              $pk = Get-ChildItem -Path $dest -Recurse -Filter package.json | Where-Object { $_.FullName -notmatch 'node_modules' } | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+              if ($pk) { $v = (Get-Content $pk.FullName -Raw | ConvertFrom-Json).version; Write-Host "  найден package.json, версия $v"; $cands += [pscustomobject]@{ Dir = $pk.Directory.FullName; Ver = [version]$v } }
+              else { Get-ChildItem -Path $dest -Recurse -Filter *.zip | ForEach-Object { $queue.Add($_.FullName) } }
+            }
+            if (-not $cands) { Write-Error "Не найден zip-архив с исходниками (package.json). Загрузите в репозиторий файл OfficeFlex-source.zip"; exit 1 }
+            $best = $cands | Sort-Object Ver -Descending | Select-Object -First 1
+            Write-Host "Использую исходники версии $($best.Ver)"
+            Copy-Item -Path (Join-Path $best.Dir '*') -Destination . -Recurse -Force
+          }
+          Get-ChildItem
+
+      - name: Установить Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 20
+
+      - name: Установить зависимости
+        run: npm ci
+
+      - name: Проверить подлинность SheetJS (сравнение с официальным cdn.sheetjs.com)
+        shell: pwsh
+        run: |
+          $ver = (Get-Content node_modules/xlsx/package.json | ConvertFrom-Json).version
+          Invoke-WebRequest -Uri "https://cdn.sheetjs.com/xlsx-$ver/xlsx-$ver.tgz" -OutFile sheetjs-official.tgz
+          New-Item -ItemType Directory -Force sheetjs-official | Out-Null
+          tar -xzf sheetjs-official.tgz -C sheetjs-official
+          $a = (Get-FileHash node_modules/xlsx/dist/xlsx.full.min.js -Algorithm SHA256).Hash
+          $b = (Get-FileHash sheetjs-official/package/dist/xlsx.full.min.js -Algorithm SHA256).Hash
+          Write-Host "SheetJS $ver  npm: $a  official: $b"
+          if ($a -ne $b) { Write-Error "Файл SheetJS отличается от официального — сборка остановлена"; exit 1 }
+          Remove-Item -Recurse -Force sheetjs-official, sheetjs-official.tgz
+
+      - name: Аудит зависимостей
+        run: npm audit --omit=dev --audit-level=critical
+        continue-on-error: true
+
+      - name: Проверить исходники (синтаксис JavaScript)
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path src, build -Recurse -Filter *.js | Where-Object { $_.FullName -notmatch 'node_modules|fonts-data' }
+          foreach ($f in $files) { node --check $f.FullName; if ($LASTEXITCODE -ne 0) { Write-Error "Ошибка синтаксиса: $($f.FullName)"; exit 1 } }
+          Write-Host "Проверено файлов: $($files.Count)"
+
+      - name: Шаблоны для «Создать» в Проводнике (DOCX, XLSX)
+        run: node build/make-templates.js
+
+      - name: Собрать exe (установщик и портативная версия)
+        run: npx electron-builder --win --x64 --publish never
+
+      - name: Сохранить exe как артефакт
+        uses: actions/upload-artifact@v4
+        with:
+          name: OfficeFlex-Windows-x64
+          path: |
+            dist/*.exe
+          if-no-files-found: error
+
+      - name: Версия приложения
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Опубликовать релиз с exe
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: OfficeFlex ${{ steps.ver.outputs.version }} (сборка ${{ github.run_number }})
+          files: dist/*.exe
